@@ -1,0 +1,13 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "GoRAW Studio (built Windows executable)",
+      "type": "go",
+      "request": "launch",
+      "mode": "exec",
+      "program": "${workspaceFolder}/rawstudio.exe",
+      "cwd": "${workspaceFolder}"
+    }
+  ]
+}
