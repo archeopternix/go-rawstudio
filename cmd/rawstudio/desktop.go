@@ -79,9 +79,9 @@ type editor struct {
 	sourceFull, inspectNext      bool
 }
 
-func desktop(parent context.Context, calibration *studio.Calibration, options studio.ExportOptions, projectPath string, rawWorkingBytes uint64, initial []string) error {
+func desktop(parent context.Context, calibration *studio.Calibration, options studio.ExportOptions, projectPath, windowConfig string, rawWorkingBytes uint64, initial []string) error {
 	ctx, stop := context.WithCancel(parent)
-	prefs, settingsPath := windowSettings()
+	prefs, settingsPath := windowSettings(windowConfig)
 	app := yui.NewDesktop("GoRAW Studio", prefs.Width, prefs.Height, 920, 680)
 	if err := app.UseTheme(yui.Fluent, systemDark(), 0); err != nil {
 		stop()
@@ -201,6 +201,7 @@ func desktop(parent context.Context, calibration *studio.Calibration, options st
 		yui.Button("Paste edits").OnClick(e.pasteEdits).EnabledWhen(e.available),
 		yui.Button("Compare").OnClick(e.compare).EnabledWhen(e.available),
 		yui.Button("Crop").OnClick(e.crop).EnabledWhen(e.available),
+		yui.Button("Embedded JPEG").OnClick(e.showEmbedded).EnabledWhen(e.available),
 		yui.Button("Exact preview").OnClick(func() { e.render(true, false) }).EnabledWhen(e.available),
 		yui.Button("Fast preview").OnClick(func() { e.render(false, false) }).EnabledWhen(e.available),
 		yui.Button("Fit").OnClick(e.fit).EnabledWhen(e.available),
@@ -493,23 +494,13 @@ func (e *editor) render(exact, debounce bool) {
 			}
 		}
 		if openErr != nil {
-			e.post(ctx, func() { e.renderFailed(item, snapshot, openErr) })
+			base, _ := snapshot.photo.EmbeddedPreview(ctx)
+			e.post(ctx, func() { e.finishPreviewError(item, snapshot, base, openErr) })
 			return
 		}
 		base, err := e.cache.develop(ctx, snapshot.photo, cal, snapshot.settings, exact)
 		if err != nil {
-			e.post(ctx, func() {
-				if base.Embedded {
-					e.sourceFull = false
-					e.source.Set(base.Image)
-				}
-				e.renderFailed(item, snapshot, err)
-				if base.Embedded {
-					item.status = "Embedded JPEG preview only"
-					e.status.Set(item.status + " — " + err.Error())
-					e.refreshRows()
-				}
-			})
+			e.post(ctx, func() { e.finishPreviewError(item, snapshot, base, err) })
 			return
 		}
 		img, diagnostics, err := studio.Render(ctx, base, snapshot.settings)
@@ -570,6 +561,43 @@ func (e *editor) render(exact, debounce bool) {
 			e.refreshRows()
 		})
 	})
+}
+
+func (e *editor) finishPreviewError(item *entry, snapshot entry, base studio.Base, err error) {
+	e.renderFailed(item, snapshot, err)
+	if base.Embedded {
+		e.setEmbedded(base)
+		item.status = "Embedded JPEG preview only"
+		e.status.Set(item.status + " — " + err.Error())
+		e.refreshRows()
+	}
+}
+
+func (e *editor) showEmbedded() {
+	item := e.current
+	if e.locked || item == nil || item.photo.Path == "" {
+		return
+	}
+	photo := item.photo
+	e.submit(func(ctx context.Context) {
+		base, err := photo.EmbeddedPreview(ctx)
+		e.post(ctx, func() {
+			e.finishJob()
+			if err != nil {
+				e.status.Set(err.Error())
+				return
+			}
+			e.setEmbedded(base)
+			item.status = "Embedded JPEG preview"
+			e.status.Set("Embedded JPEG preview · use Fast preview to return to the developed image.")
+			e.refreshRows()
+		})
+	})
+}
+
+func (e *editor) setEmbedded(base studio.Base) {
+	e.clearPreview()
+	e.source.Set(base.Image)
 }
 
 func (e *editor) renderFailed(item *entry, snapshot entry, err error) {

@@ -3,8 +3,10 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/draw"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -20,27 +22,54 @@ type windowPreferences struct {
 	Split         float32
 }
 
-func windowSettings() (windowPreferences, string) {
+func windowSettings(path string) (windowPreferences, string) {
 	prefs := windowPreferences{1320, 900, .7}
-	config, err := os.UserConfigDir()
-	if err != nil {
-		return prefs, ""
-	}
-	path := filepath.Join(config, "GoRAW Studio", "window.json")
-	if data, err := os.ReadFile(path); err == nil {
-		var saved windowPreferences
-		if json.Unmarshal(data, &saved) == nil &&
-			saved.Width >= 920 && saved.Width <= 8192 && saved.Height >= 680 && saved.Height <= 8192 &&
-			saved.Split >= .2 && saved.Split <= .85 {
-			prefs = saved
+	if path == "" {
+		config, err := os.UserConfigDir()
+		if err != nil {
+			return prefs, ""
 		}
+		path = filepath.Join(config, "GoRAW Studio", "window.json")
+	}
+	if saved, err := readWindow(path); err == nil {
+		prefs = saved
 	}
 	return prefs, path
+}
+
+func readWindow(path string) (windowPreferences, error) {
+	var prefs windowPreferences
+	file, err := os.Open(path)
+	if err != nil {
+		return prefs, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return prefs, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > 4096 {
+		return prefs, errors.New("invalid window preferences file")
+	}
+	decoder := json.NewDecoder(io.LimitReader(file, 4096))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&prefs); err != nil {
+		return prefs, err
+	}
+	if decoder.Decode(new(any)) != io.EOF ||
+		prefs.Width < 920 || prefs.Width > 8192 || prefs.Height < 680 || prefs.Height > 8192 ||
+		prefs.Split < .2 || prefs.Split > .85 {
+		return prefs, errors.New("invalid window preferences")
+	}
+	return prefs, nil
 }
 
 func saveWindow(path string, prefs windowPreferences) error {
 	if path == "" {
 		return nil
+	}
+	if _, err := readWindow(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("cannot replace %s: %w", path, err)
 	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {

@@ -1,14 +1,12 @@
 package studio
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"image"
-	"image/jpeg"
 	_ "image/png"
 	"io"
 	"os"
@@ -151,28 +149,19 @@ func (p Photo) Develop(ctx context.Context, c *Calibration, settings Settings, f
 		return base, p.checkSource()
 	}
 	options, calErr := p.development(c, settings, final)
-	if final && calErr != nil {
-		return Base{}, calErr
+	if calErr != nil {
+		return p.previewAfterFailure(ctx, final, calErr)
 	}
-	sensor, err := rawdecode.DecodeFile(ctx, p.Path, rawdecode.Options{MaxPixels: maxPixels, IncludePreview: calErr != nil})
+	sensor, err := rawdecode.DecodeFile(ctx, p.Path, rawdecode.Options{MaxPixels: maxPixels})
 	if err != nil {
-		return Base{}, fmt.Errorf("decode %s: %w", p.Info.Detection.Format, err)
+		return p.previewAfterFailure(ctx, final, fmt.Errorf("decode %s: %w", p.Info.Detection.Format, err))
 	}
 	if err := p.checkSource(); err != nil {
 		return Base{}, err
 	}
-	if calErr != nil {
-		config, err := jpeg.DecodeConfig(bytes.NewReader(sensor.PreviewJPEG))
-		if err == nil && validDimensions(config.Width, config.Height) {
-			if img, err := jpeg.Decode(contextReader{ctx, bytes.NewReader(sensor.PreviewJPEG)}); err == nil {
-				return Base{Image: DisplayImage(img), Size: img.Bounds().Size(), Embedded: true}, calErr
-			}
-		}
-		return Base{}, calErr
-	}
 	result, err := rawdevelop.DevelopDetailed(ctx, sensor, options)
 	if err != nil {
-		return Base{}, fmt.Errorf("develop RAW: %w", err)
+		return p.previewAfterFailure(ctx, final, fmt.Errorf("develop RAW: %w", err))
 	}
 	base := Base{Image: result.Image, Size: result.Image.Bounds().Size(), Warnings: append(sensor.Info.Warnings, result.Warnings...)}
 	if result.Info.ClippedSensorSites > 0 {
@@ -182,6 +171,17 @@ func (p Photo) Develop(ctx context.Context, c *Calibration, settings Settings, f
 		base.Image = DisplayImage(result.Image)
 	}
 	return base, ctx.Err()
+}
+
+func (p Photo) previewAfterFailure(ctx context.Context, final bool, cause error) (Base, error) {
+	if final || ctx.Err() != nil {
+		return Base{}, cause
+	}
+	base, err := p.EmbeddedPreview(ctx)
+	if err != nil && !errors.Is(err, errNoEmbedded) {
+		return Base{}, errors.Join(cause, err)
+	}
+	return base, cause
 }
 
 func (p Photo) development(c *Calibration, settings Settings, final bool) (rawdevelop.Options, error) {

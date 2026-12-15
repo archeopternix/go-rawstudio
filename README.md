@@ -11,17 +11,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1
 .\rawstudio.exe
 ```
 
-In VS Code, run the **GoRAW Studio (built Windows executable)** launch configuration after building. To compile-check the unpatched dependencies, run `$env:CGO_ENABLED = '0'` followed by `go build ./...`.
+In VS Code, run the **GoRAW Studio (built Windows executable)** launch configuration after building. To compile-check the unpatched dependencies, run `$env:CGO_ENABLED = '0'` followed by `go build ./...`. See the [desktop GoDoc](cmd/rawstudio/doc.go) and [processing GoDoc](internal/studio/doc.go) for implementation details.
 
 ## Edit and export
 
 1. Use **Open files**, **Open folder**, or drop a file on the window. Windows supports selecting several files in the native picker. The filmstrip fills in as files are rendered. Use Ctrl-click or Shift-click in the file list to select multiple rows.
-2. Load a matching RAW calibration and use **Calibration details** to inspect its capture mode and provenance. **RAW white balance** offers as-shot, manual gains, and a neutral reference in sensor coordinates. Fast RAW previews use Malvar. **Exact preview**, **100%**, and RAW exports use full-resolution RCD.
+2. Use **Embedded JPEG** to view the camera preview when the Panasonic RAW contains one. It can also appear automatically when the RAW cannot be developed. Load a matching calibration and use **Calibration details** to inspect its capture mode and provenance. **RAW white balance** offers as-shot, manual gains, and a neutral reference in sensor coordinates. Fast RAW previews use Malvar. **Exact preview**, **100%**, and RAW exports use full-resolution RCD.
 3. Use **Crop**, **Compare**, the adjustment controls, or a development preset. **Compare** uses a fast preview with matching image dimensions. Black-frame removal can supply the vignette analysis region. An explicit crop takes precedence over automatic cropping. **Use detected frame crop** saves the detected rectangle as an explicit crop. Automatic filters can give different results at preview and export resolutions.
 4. **Save edits** writes YAML and checks the source digest, calibration digest and processing revision on reopen. Existing JSON sidecars still open. Choose **Project folder** to save there instead. Project sidecar filenames include a source path digest to distinguish identical basenames. If the project has no sidecar for a source, the app checks beside that source.
 5. **Export selection** and **Export all** write native-resolution 16-bit sRGB PNG by default. JPEG, output size, and privacy options can be loaded from an export preset. The app checks batch collisions before developing images and protects existing targets during publication. **Batch log** shows per-file activity and **Retry failed** reruns failed or cancelled files with the current export settings. Each output has a `.metadata.json` companion.
 
-Shortcuts include Ctrl+O (open), Ctrl+S (save), Ctrl+E (export selection), Ctrl+Z/Ctrl+Y (undo/redo), Ctrl+Page Up/Down (switch photo), Ctrl+0 (fit), Ctrl+1 (100%), and Ctrl+B (compare). On Windows, the app reads the system light/dark preference at startup and saves the window size and panel split.
+Shortcuts include Ctrl+O (open), Ctrl+S (save), Ctrl+E (export selection), Ctrl+Z/Ctrl+Y (undo/redo), Ctrl+Page Up/Down (switch photo), Ctrl+0 (fit), Ctrl+1 (100%), and Ctrl+B (compare). On Windows, the app reads the system light/dark preference at startup and saves the window size and panel split. Use `-window-config .\window.json` to store preferences at a different writable path.
 
 The same executable can export several files without opening a window. With no sidecar it uses neutral settings.
 
@@ -88,7 +88,7 @@ This example describes the pinned decoder's LX15 reference capture. Use the valu
 | Other RAW files | Content recognition and metadata where supported by the decoder |
 | JPEG, PNG | Direct editing for standard sRGB inputs. Untagged RGB is assumed to be sRGB. Convert ICC-tagged images and apply any RGB EXIF rotation before opening. |
 
-One worker runs previews and exports. The app accepts at most 25 megapixels and 128 MiB per source. Developed fast previews use a 64 MiB least-recently-used cache. `-raw-memory-mib` sets the RAW developer's working allocation limit (512 MiB by default). Decoder buffers, RGB filters and the desktop have additional memory costs. The decoder exposes the embedded JPEG after a successful sensor decode. TIFF export and slide-session calibration are outside V1.0.
+One worker runs previews and exports. The app accepts at most 25 megapixels and 128 MiB per source. Developed fast previews use a 64 MiB least-recently-used cache. `-raw-memory-mib` sets the RAW developer's working allocation limit (512 MiB by default). Decoder buffers, RGB filters and the desktop have additional memory costs. Embedded Panasonic JPEGs are read independently of RAW development and are view-only. TIFF export and slide-session calibration remain in the [concept backlog](docs/go-rawstudio_codex_v1.0.md).
 
 ## Dependencies and validation
 
@@ -98,4 +98,6 @@ Both reference captures exported as 5472 × 3648, 16-bit sRGB PNG. The LX10 samp
 
 Headless checks covered missing calibration, LX10 manual and neutral-region white balance, mixed batches, output collisions, JPEG export and import, YAML sidecar round trips, crop and rotation, source replacement, and cancellation at encoding. A Nikon D90 NEF was identified by content and reported as unsupported. [Nikon D90 fixture](https://raw.pixls.us/getfile.php/1325/nice/Nikon%20-%20D90%20-%2012bit%2012bit%20compressed%20%28Lossy%20%28type%202%29%29%20%283%3A2%29.NEF)
 
-The patched Windows executable opened using Vulkan. Desktop controller checks covered rapid edits and source switching, undo/redo, save/reopen, the 100% viewer and the unsaved-close guard.
+The patched Windows executable opened using Vulkan and saved preferences to a writable `-window-config` path. Desktop checks covered rapid edits and source switching, undo/redo, save/reopen, the 100% viewer and the unsaved-close guard. Windows automation selected two files in the native picker and exercised the Open and Next Photo shortcut routes.
+
+The LX10 and LX15 reference files each supplied a 1920 × 1280 embedded JPEG without calibration. The same LX10 preview opened from a copy with a truncated sensor payload, while sensor decoding failed. [Panasonic JpgFromRaw tag reference](https://www.chiark.greenend.org.uk/doc/libimage-exiftool-perl/html/TagNames/PanasonicRaw.html)
