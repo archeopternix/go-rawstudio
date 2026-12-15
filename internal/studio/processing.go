@@ -35,13 +35,24 @@ type Identity struct {
 }
 
 type Photo struct {
-	Path     string
-	Identity Identity
-	Info     rawdecode.Info
-	RGB      string
+	Path             string
+	ProjectDirectory string
+	RawWorkingBytes  uint64
+	Identity         Identity
+	Info             rawdecode.Info
+	RGB              string
 }
 
 func Open(ctx context.Context, path string) (Photo, error) {
+	return open(ctx, path, true)
+}
+
+// Probe identifies a source without hashing its full contents.
+func Probe(ctx context.Context, path string) (Photo, error) {
+	return open(ctx, path, false)
+}
+
+func open(ctx context.Context, path string, digest bool) (Photo, error) {
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return Photo{}, err
@@ -88,11 +99,15 @@ func Open(ctx context.Context, path string) (Photo, error) {
 			return p, fmt.Errorf("%w: %s", rawdecode.ErrUnsupportedFormat, detected.Format)
 		}
 	}
-	hash := sha256.New()
-	if _, err := io.Copy(hash, contextReader{ctx, f}); err != nil {
-		return p, fmt.Errorf("read source identity: %w", err)
+	if digest {
+		hash := sha256.New()
+		if _, err := io.Copy(hash, contextReader{ctx, f}); err != nil {
+			return p, fmt.Errorf("read source identity: %w", err)
+		}
+		p.Identity.SHA256 = hex.EncodeToString(hash.Sum(nil))
+	} else if err := ctx.Err(); err != nil {
+		return p, err
 	}
-	p.Identity.SHA256 = hex.EncodeToString(hash.Sum(nil))
 	return p, p.checkSource()
 }
 
@@ -106,6 +121,9 @@ func (p Photo) checkSource() error {
 	}
 	return nil
 }
+
+// CheckSource checks whether the on-disk source still matches its opened identity.
+func (p Photo) CheckSource() error { return p.checkSource() }
 
 type Base struct {
 	Image    image.Image
@@ -180,10 +198,40 @@ func (p Photo) development(c *Calibration, settings Settings, final bool) (rawde
 	black := make([]float64, 4)
 	for i, level := range s.BlackLevels {
 		black[i] = float64(level)
+		if c.White[i] <= black[i] {
+			return rawdevelop.Options{}, fmt.Errorf("%w: saturation code for CFA site %d must exceed its black level", rawdevelop.ErrMissingCalibration, i+1)
+		}
+	}
+	workingBytes := p.RawWorkingBytes
+	if workingBytes == 0 {
+		workingBytes = 512 << 20
 	}
 	options := rawdevelop.Options{
 		MatrixProfile: &c.profile, Levels: &rawdevelop.SensorLevels{Black: black, White: c.White},
-		ExposureEV: settings.RawExposure, MaxPixels: maxPixels, MaxWorkingBytes: 512 << 20,
+		ExposureEV: settings.RawExposure, MaxPixels: maxPixels, MaxWorkingBytes: workingBytes,
+	}
+	if settings.LinearClip {
+		options.Tone = rawdevelop.ToneLinearClip
+	}
+	switch settings.RawWB.Mode {
+	case "manual":
+		gains := make([]float64, len(s.CFA.Pattern))
+		for i, site := range s.CFA.Pattern {
+			switch site {
+			case rawdecode.Red:
+				gains[i] = settings.RawWB.Gains[0]
+			case rawdecode.Green:
+				gains[i] = settings.RawWB.Gains[1]
+			case rawdecode.Blue:
+				gains[i] = settings.RawWB.Gains[2]
+			}
+		}
+		options.WhiteBalance = rawdevelop.WhiteBalanceOptions{Mode: rawdevelop.WBManual, Gains: gains}
+	case "neutral_region":
+		if !settings.RawWB.Region.In(image.Rect(0, 0, s.Width, s.Height)) {
+			return rawdevelop.Options{}, errors.New("neutral reference is outside the RAW sensor")
+		}
+		options.WhiteBalance = rawdevelop.WhiteBalanceOptions{Mode: rawdevelop.WBNeutralReference, NeutralRegion: settings.RawWB.Region}
 	}
 	if final {
 		options.Demosaic = rawdevelop.DemosaicRCD
@@ -198,6 +246,20 @@ func Render(ctx context.Context, base Base, settings Settings) (image.Image, []f
 	return render(ctx, base, settings, 0)
 }
 
+// FrameCrop converts a detected black-frame crop to full-resolution coordinates.
+func FrameCrop(base Base, steps []filters.Diagnostics) image.Rectangle {
+	for _, step := range steps {
+		if step.Filter != "BlackFrame" || step.Crop == nil || step.Crop.Empty() || *step.Crop == base.Image.Bounds() {
+			continue
+		}
+		b := base.Image.Bounds()
+		r := step.Crop.Sub(b.Min)
+		return image.Rect(r.Min.X*base.Size.X/b.Dx(), r.Min.Y*base.Size.Y/b.Dy(),
+			(r.Max.X*base.Size.X+b.Dx()-1)/b.Dx(), (r.Max.Y*base.Size.Y+b.Dy()-1)/b.Dy())
+	}
+	return image.Rectangle{}
+}
+
 func render(ctx context.Context, base Base, settings Settings, maxEdge int) (image.Image, []filters.Diagnostics, error) {
 	if err := settings.Validate(); err != nil {
 		return nil, nil, err
@@ -206,7 +268,32 @@ func render(ctx context.Context, base Base, settings Settings, maxEdge int) (ima
 		return nil, nil, errors.New("a developed image is required")
 	}
 	var steps []filters.Filter
+	var diagnostics []filters.Diagnostics
+	frame := base.Image.Bounds()
+	for _, step := range settings.Filters {
+		if step.Enabled && step.Type == "black_frame" {
+			estimate, err := filters.DetectBlackFrame(ctx, base.Image)
+			if err != nil {
+				return nil, nil, err
+			}
+			frame = estimate.Rect
+			diagnostics = append(diagnostics, filters.Diagnostics{Filter: "BlackFrame", Crop: &frame, Confidence: &estimate.Confidence,
+				Warnings: estimate.Warnings, Applied: settings.Crop == (image.Rectangle{}) && frame != base.Image.Bounds()})
+		}
+	}
+	for _, step := range settings.Filters {
+		if step.Enabled && step.Type == "vignette" {
+			cfg := filters.DefaultVignetteConfig()
+			cfg.AnalysisRegion = frame
+			filter, err := filters.NewVignette(cfg)
+			if err != nil {
+				return nil, nil, err
+			}
+			steps = append(steps, filter)
+		}
+	}
 	outputSize := base.Image.Bounds().Size()
+	cropRect := frame
 	if settings.Crop != (image.Rectangle{}) {
 		if !settings.Crop.In(image.Rectangle{Max: base.Size}) {
 			return nil, nil, errors.New("crop is outside the oriented image")
@@ -215,18 +302,21 @@ func render(ctx context.Context, base Base, settings Settings, maxEdge int) (ima
 		r := settings.Crop
 		rect := image.Rect(r.Min.X*size.X/base.Size.X, r.Min.Y*size.Y/base.Size.Y,
 			(r.Max.X*size.X+base.Size.X-1)/base.Size.X, (r.Max.Y*size.Y+base.Size.Y-1)/base.Size.Y)
-		crop, err := filters.NewCrop(filters.CropConfig{Rect: rect.Add(base.Image.Bounds().Min)})
+		cropRect = rect.Add(base.Image.Bounds().Min)
+	}
+	if cropRect != base.Image.Bounds() {
+		crop, err := filters.NewCrop(filters.CropConfig{Rect: cropRect})
 		if err != nil {
 			return nil, nil, err
 		}
 		steps = append(steps, crop)
-		outputSize = rect.Size()
+		outputSize = cropRect.Size()
 	}
 	if max(outputSize.X, outputSize.Y) <= maxEdge {
 		maxEdge = 0
 	}
 	for _, step := range settings.Filters {
-		if !step.Enabled {
+		if !step.Enabled || step.Type == "black_frame" || step.Type == "vignette" {
 			continue
 		}
 		filter, err := makeFilter(step)
@@ -249,7 +339,7 @@ func render(ctx context.Context, base Base, settings Settings, maxEdge int) (ima
 		return nil, nil, err
 	}
 	result, err := pipeline.Apply(ctx, base.Image)
-	return result.Image, result.Steps, err
+	return result.Image, append(diagnostics, result.Steps...), err
 }
 
 func makeFilter(step Adjustment) (filters.Filter, error) {
@@ -262,6 +352,10 @@ func makeFilter(step Adjustment) (filters.Filter, error) {
 		return filters.NewAutoLevels()
 	case "sharpen":
 		return filters.NewSharpen()
+	case "white_balance":
+		return filters.NewWhiteBalance()
+	case "flip_x", "flip_y":
+		return filters.NewFlip(filters.FlipConfig{Horizontal: step.Type == "flip_x", Vertical: step.Type == "flip_y"})
 	}
 	if step.Amount == 0 {
 		return nil, nil
@@ -279,6 +373,30 @@ func makeFilter(step Adjustment) (filters.Filter, error) {
 		cfg := filters.DefaultSaturationConfig()
 		cfg.Amount = step.Amount
 		return filters.NewSaturation(cfg)
+	case "vibrance":
+		cfg := filters.DefaultVibranceConfig()
+		cfg.Amount = step.Amount
+		return filters.NewVibrance(cfg)
+	case "gamma":
+		cfg := filters.DefaultGammaConfig()
+		cfg.Gamma = step.Amount
+		return filters.NewGamma(cfg)
+	case "shadows":
+		cfg := filters.DefaultShadowsConfig()
+		cfg.Amount = step.Amount
+		return filters.NewShadows(cfg)
+	case "highlights":
+		cfg := filters.DefaultHighlightsConfig()
+		cfg.Amount = step.Amount
+		return filters.NewHighlights(cfg)
+	case "rotate":
+		cfg := filters.DefaultRotateConfig()
+		cfg.AngleDegrees, cfg.Canvas = step.Amount, filters.ExpandCanvas
+		return filters.NewRotate(cfg)
+	case "straighten":
+		cfg := filters.DefaultStraightenConfig()
+		cfg.Mode, cfg.AngleDegrees = filters.Manual, step.Amount
+		return filters.NewStraighten(cfg)
 	}
 	return nil, fmt.Errorf("unknown filter %q", step.Type)
 }
@@ -289,6 +407,9 @@ func DisplayImage(img image.Image) image.Image {
 	}
 	return scale(img, previewEdge)
 }
+
+// Thumbnail returns a small image suitable for retaining in the filmstrip.
+func Thumbnail(img image.Image) image.Image { return scale(img, 96) }
 
 type resizeFilter int
 

@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -16,6 +18,8 @@ import (
 	"github.com/archeopternix/go-rawstudio/internal/studio"
 	yui "github.com/archeopternix/goyui"
 	"github.com/archeopternix/goyui/media"
+	"github.com/gogpu/ui/event"
+	"github.com/gogpu/ui/widget"
 )
 
 type entry struct {
@@ -45,11 +49,17 @@ type editor struct {
 	selected        map[int]bool
 	anchor          int
 	exporting       []*entry
+	exportID        uint64
+	failedExports   []*entry
+	batchLog        []string
 	cal             *studio.Calibration
 	base            studio.Base
-	rawEV           float64
-	recover         bool
-	exact           bool
+	detectedCrop    image.Rectangle
+	cache           previewCache
+	project         string
+	rawWorkingBytes uint64
+	thumbnails      map[*entry]image.Image
+	thumbnailOrder  []*entry
 	locked, closing bool
 	lastSlider      string
 	lastDrag        time.Time
@@ -63,20 +73,32 @@ type editor struct {
 	view                         yui.Value[media.ImageView]
 	hist                         [3]yui.Value[[256]uint64]
 	canvas, controls             *yui.Region
+	filmstrip                    *yui.Region
 	viewer                       yui.Component
 	alternate                    bool
+	sourceFull, inspectNext      bool
 }
 
-func desktop(parent context.Context, calibration *studio.Calibration, options studio.ExportOptions, initial []string) error {
+func desktop(parent context.Context, calibration *studio.Calibration, options studio.ExportOptions, projectPath string, rawWorkingBytes uint64, initial []string) error {
 	ctx, stop := context.WithCancel(parent)
-	app := yui.NewDesktop("GoRAW Studio", 1320, 900, 920, 680)
+	prefs, settingsPath := windowSettings()
+	app := yui.NewDesktop("GoRAW Studio", prefs.Width, prefs.Height, 920, 680)
+	if err := app.UseTheme(yui.Fluent, systemDark(), 0); err != nil {
+		stop()
+		return err
+	}
+	app.OnResize(func(width, height int) {
+		if width >= 920 && height >= 680 {
+			prefs.Width, prefs.Height = width, height
+		}
+	})
 	e := &editor{
-		app: app, ctx: ctx, cancel: stop, cal: calibration, tasks: make(chan task, 1),
-		selected: make(map[int]bool), anchor: -1,
+		app: app, ctx: ctx, cancel: stop, cal: calibration, project: projectPath, rawWorkingBytes: rawWorkingBytes, tasks: make(chan task, 1),
+		selected: make(map[int]bool), anchor: -1, thumbnails: make(map[*entry]image.Image),
 		available: yui.NewValue(true), status: yui.NewValue("Open a RAW, JPEG or PNG file."),
 		details: yui.NewValue(""), calibration: yui.NewValue(""), rows: yui.NewValue([]string(nil)), selection: yui.NewValue(-1),
 		source: yui.NewValue[image.Image](nil), view: yui.NewValue(media.ImageView{Zoom: 1}),
-		controls: yui.NewRegion(yui.Text("Open an image to edit")),
+		controls: yui.NewRegion(yui.Text("Open an image to edit")), filmstrip: yui.NewRegion(yui.Text("No photos")),
 	}
 	e.viewer = media.ImageViewer(e.source, "Image", e.view, nil)
 	e.canvas = yui.NewRegion(e.viewer)
@@ -103,6 +125,7 @@ func desktop(parent context.Context, calibration *studio.Calibration, options st
 	defer func() { stop(); <-done }()
 
 	input, directory, cal, preset := yui.NewValue(""), yui.NewValue(""), yui.NewValue(""), yui.NewValue("")
+	project, exportPreset := yui.NewValue(projectPath), yui.NewValue("")
 	destination, suffix := yui.NewValue(options.Directory), yui.NewValue(options.Suffix)
 	jpeg, privacy, quality := yui.NewValue(options.JPEG), yui.NewValue(options.Private), yui.NewValue(options.Quality)
 	maxEdge := yui.NewValue(options.MaxEdge)
@@ -115,11 +138,48 @@ func desktop(parent context.Context, calibration *studio.Calibration, options st
 			input.Set("")
 		}
 	})()
+	openPhotos := func() {
+		if e.locked {
+			return
+		}
+		if runtime.GOOS != "windows" {
+			app.ShowError("Open file", open.Choose())
+			return
+		}
+		paths, err := chooseMultiple()
+		if err != nil {
+			app.ShowError("Open files", err)
+		} else if len(paths) == 1 {
+			e.openFile(paths[0])
+		} else if len(paths) > 1 {
+			e.openMany(paths)
+		}
+	}
 	defer directory.SubscribeForever(e.openDirectory)()
 	defer cal.SubscribeForever(e.loadCalibration)()
 	defer preset.SubscribeForever(e.loadPreset)()
+	defer project.SubscribeForever(e.setProject)()
+	defer exportPreset.SubscribeForever(func(path string) {
+		if path == "" {
+			return
+		}
+		loaded, err := studio.ReadExportPreset(path)
+		if err != nil {
+			e.status.Set(err.Error())
+			return
+		}
+		destination.Set(loaded.Directory)
+		suffix.Set(loaded.Suffix)
+		jpeg.Set(loaded.JPEG)
+		privacy.Set(loaded.Private)
+		quality.Set(loaded.Quality)
+		maxEdge.Set(loaded.MaxEdge)
+	})()
+	exportOptions := func() studio.ExportOptions {
+		return studio.ExportOptions{Directory: destination.Get(), Suffix: suffix.Get(), JPEG: jpeg.Get(), Private: privacy.Get(), Quality: quality.Get(), MaxEdge: maxEdge.Get()}
+	}
 	export := func(all bool) {
-		e.export(all, studio.ExportOptions{Directory: destination.Get(), Suffix: suffix.Get(), JPEG: jpeg.Get(), Private: privacy.Get(), Quality: quality.Get(), MaxEdge: maxEdge.Get()})
+		e.export(all, exportOptions())
 	}
 	presets := builtinPresets()
 	names := make([]string, len(presets))
@@ -127,9 +187,10 @@ func desktop(parent context.Context, calibration *studio.Calibration, options st
 		names[i] = preset.name
 	}
 	presetIndex := yui.NewValue(-1)
-	files := yui.Row().Gap(8).Children(open.Button().EnabledWhen(e.available),
+	files := yui.Row().Gap(8).Children(yui.Button("Open files").OnClick(openPhotos).EnabledWhen(e.available),
 		yui.DirectoryPicker(app, "Open folder", directory).Button().EnabledWhen(e.available),
 		yui.FilePicker(app, "Load calibration", cal, ".json").Button().EnabledWhen(e.available),
+		yui.Button("Calibration details").OnClick(e.calibrationDetails),
 		yui.FilePicker(app, "Load preset", preset, ".json", ".yaml").Button().EnabledWhen(e.available),
 		yui.Button("Save edits").OnClick(e.save).EnabledWhen(e.available),
 		yui.Button("Cancel job").OnClick(e.cancelJob))
@@ -141,35 +202,62 @@ func desktop(parent context.Context, calibration *studio.Calibration, options st
 		yui.Button("Compare").OnClick(e.compare).EnabledWhen(e.available),
 		yui.Button("Crop").OnClick(e.crop).EnabledWhen(e.available),
 		yui.Button("Exact preview").OnClick(func() { e.render(true, false) }).EnabledWhen(e.available),
-		yui.Button("Fast preview").OnClick(func() { e.render(false, false) }).EnabledWhen(e.available))
+		yui.Button("Fast preview").OnClick(func() { e.render(false, false) }).EnabledWhen(e.available),
+		yui.Button("Fit").OnClick(e.fit).EnabledWhen(e.available),
+		yui.Button("100%").OnClick(e.actualPixels).EnabledWhen(e.available))
 	presetBar := yui.Row().Gap(8).Children(yui.Dropdown("Development preset", names, presetIndex),
 		yui.Button("Apply to selection").EnabledWhen(e.available).OnClick(func() {
 			if i := presetIndex.Get(); i >= 0 && i < len(presets) {
 				e.applyPreset(presets[i].settings())
 			}
-		}))
+		}), yui.DirectoryPicker(app, "Project folder", project).Button().EnabledWhen(e.available),
+		yui.Button("Use source folders").EnabledWhen(e.available).OnClick(func() { project.Set("") }),
+		yui.FilePicker(app, "Load export preset", exportPreset, ".yaml", ".yml", ".json").Button().EnabledWhen(e.available))
 	output := yui.Row().Gap(8).Children(yui.DirectoryPicker(app, "Output folder", destination).Button().EnabledWhen(e.available),
 		yui.TextField("Filename suffix").Bind(suffix),
 		yui.Checkbox("JPEG", jpeg), yui.IntegerField("JPEG quality", quality, 1, 100, nil), yui.Checkbox("Private metadata", privacy),
 		yui.IntegerField("Max edge (px, 0 for native)", maxEdge, 0, 25_000_000, nil))
 	exportButtons := yui.Row().Gap(8).Children(
 		yui.Button("Export selection").OnClick(func() { export(false) }).EnabledWhen(e.available),
-		yui.Button("Export all").OnClick(func() { export(true) }).EnabledWhen(e.available))
+		yui.Button("Export all").OnClick(func() { export(true) }).EnabledWhen(e.available),
+		yui.Button("Retry failed").OnClick(func() { e.exportEntries(e.failedExports, exportOptions()) }).EnabledWhen(e.available),
+		yui.Button("Batch log").OnClick(e.showBatchLog))
+	ratio := yui.NewValue(prefs.Split)
 	content := yui.Box(yui.BoxStyle{Height: 515}, yui.Split(e.canvas,
 		yui.Scroll().Gap(10).Children(e.controls, yui.Collapsible("RGB histogram", yui.NewValue(true),
-			yui.Column().Gap(5).Children(histograms...), nil)), 420, 270, yui.NewValue(float32(.7))))
+			yui.Column().Gap(5).Children(histograms...), nil)), 420, 270, ratio))
 	fileList := yui.Box(yui.BoxStyle{Height: 108}, yui.ListWithSelection(e.rows, e.selection, 27, yui.ViewSelection[int]{
 		Contains: func(i int) bool { return e.selected[i] },
 		Choose:   e.chooseFile,
 	}))
-	window := yui.Window("GoRAW Studio").Size(1320, 940).OnClose(e.closeGuard).Children(yui.Scroll().Padding(12).Gap(8).Children(
-		files, actions, presetBar, yui.BoundLabel(e.calibration), yui.BoundLabel(e.details), content, fileList, output, exportButtons, yui.StatusBar(e.status)))
+	root := yui.Scroll().Padding(12).Gap(8).Children(files, actions, presetBar, yui.BoundLabel(e.calibration), yui.BoundLabel(e.details),
+		content, e.filmstrip, fileList, output, exportButtons, yui.StatusBar(e.status))
+	commands := map[event.Key]func(){
+		event.KeyO: openPhotos, event.KeyS: e.save, event.KeyE: func() { export(false) },
+		event.KeyZ: func() { e.history(false) }, event.KeyY: func() { e.history(true) },
+		event.KeyPageUp:   func() { e.chooseFile(e.selection.Get()-1, yui.SelectOnly) },
+		event.KeyPageDown: func() { e.chooseFile(e.selection.Get()+1, yui.SelectOnly) },
+		event.Key0:        e.fit, event.Key1: e.actualPixels, event.KeyB: e.compare,
+	}
+	app.OnCloseRequest(e.closeGuard)
+	if err := app.SetContent(yui.WrapNative(root, func(w widget.Widget) widget.Widget {
+		return &shortcutView{w, commands}
+	})); err != nil {
+		return err
+	}
 	if len(initial) > 0 {
 		if err := app.Post(ctx, func() { e.add(initial) }); err != nil {
 			return err
 		}
 	}
-	return app.RunWindow(window)
+	if err := app.Run(); err != nil {
+		return err
+	}
+	prefs.Split = min(.85, max(.2, ratio.Get()))
+	if err := saveWindow(settingsPath, prefs); err != nil {
+		log.Printf("Save window preferences: %v", err)
+	}
+	return nil
 }
 
 func (e *editor) submit(run func(context.Context)) {
@@ -217,6 +305,8 @@ func (e *editor) cancelJob() {
 		switch entry.status {
 		case "Queued for export", "Decoding and developing", "Filtering", "Encoding":
 			entry.status = "Export cancelled"
+			e.failedExports = append(e.failedExports, entry)
+			e.addBatchLog(entry, "Cancelled")
 		}
 	}
 	e.exporting = nil
@@ -246,23 +336,36 @@ func (e *editor) closeGuard() bool {
 }
 
 func (e *editor) add(paths []string) {
+	items := make([]*entry, 0, len(paths))
+	for _, path := range paths {
+		items = append(items, &entry{path: path, status: "Queued", settings: studio.Defaults()})
+	}
+	e.addEntries(items)
+}
+
+func (e *editor) addEntries(items []*entry) {
 	if e.locked {
 		return
 	}
 	first := len(e.files)
-	for _, path := range paths {
-		path, err := filepath.Abs(path)
+	for _, item := range items {
+		path, err := filepath.Abs(item.path)
 		if err != nil {
 			e.status.Set(err.Error())
 			continue
 		}
-		if !slices.ContainsFunc(e.files, func(item *entry) bool { return strings.EqualFold(item.path, path) }) {
-			e.files = append(e.files, &entry{path: path, status: "Queued", settings: studio.Defaults()})
+		if !slices.ContainsFunc(e.files, func(existing *entry) bool { return strings.EqualFold(existing.path, path) }) {
+			item.path = path
+			e.files = append(e.files, item)
 		}
 	}
 	e.refreshRows()
 	if len(e.files) > first {
 		e.chooseFile(first, yui.SelectOnly)
+		for i := first + 1; i < len(e.files); i++ {
+			e.selected[i] = true
+		}
+		e.refreshRows()
 	}
 }
 
@@ -306,6 +409,7 @@ func (e *editor) chooseFile(index int, action yui.SelectionAction) {
 		e.selected[index], e.anchor = true, index
 	}
 	e.selection.Set(index)
+	e.refreshFilmstrip()
 	if e.current == e.files[index] {
 		return
 	}
@@ -333,6 +437,8 @@ func (e *editor) refreshRows() {
 
 func (e *editor) clearPreview() {
 	e.base = studio.Base{}
+	e.detectedCrop = image.Rectangle{}
+	e.sourceFull = false
 	e.source.Set(nil)
 	for _, histogram := range e.hist {
 		histogram.Set([256]uint64{})
@@ -352,11 +458,10 @@ func (e *editor) render(exact, debounce bool) {
 		return
 	}
 	e.showViewer()
-	snapshot, cal, base := *item, e.cal, e.base
+	snapshot, cal, project := *item, e.cal, e.project
+	inspect := e.inspectNext
+	e.inspectNext = false
 	wasOpened := snapshot.opened
-	if base.Embedded || snapshot.settings.RawExposure != e.rawEV || snapshot.settings.Recover != e.recover || exact != e.exact {
-		base = studio.Base{}
-	}
 	item.status = "Rendering"
 	e.status.Set("Rendering " + filepath.Base(item.path))
 	e.refreshRows()
@@ -374,6 +479,8 @@ func (e *editor) render(exact, debounce bool) {
 		if !snapshot.opened {
 			snapshot.photo, openErr = studio.Open(ctx, snapshot.path)
 			if openErr == nil {
+				snapshot.photo.ProjectDirectory = project
+				snapshot.photo.RawWorkingBytes = e.rawWorkingBytes
 				snapshot.opened = true
 				if !snapshot.dirty {
 					loaded, err := snapshot.photo.Sidecar(cal)
@@ -389,23 +496,21 @@ func (e *editor) render(exact, debounce bool) {
 			e.post(ctx, func() { e.renderFailed(item, snapshot, openErr) })
 			return
 		}
-		if base.Image == nil {
-			var err error
-			base, err = snapshot.photo.Develop(ctx, cal, snapshot.settings, exact)
-			if err != nil {
-				e.post(ctx, func() {
-					if base.Embedded {
-						e.source.Set(base.Image)
-					}
-					e.renderFailed(item, snapshot, err)
-					if base.Embedded {
-						item.status = "Embedded JPEG preview only"
-						e.status.Set(item.status + " — " + err.Error())
-						e.refreshRows()
-					}
-				})
-				return
-			}
+		base, err := e.cache.develop(ctx, snapshot.photo, cal, snapshot.settings, exact)
+		if err != nil {
+			e.post(ctx, func() {
+				if base.Embedded {
+					e.sourceFull = false
+					e.source.Set(base.Image)
+				}
+				e.renderFailed(item, snapshot, err)
+				if base.Embedded {
+					item.status = "Embedded JPEG preview only"
+					e.status.Set(item.status + " — " + err.Error())
+					e.refreshRows()
+				}
+			})
+			return
 		}
 		img, diagnostics, err := studio.Render(ctx, base, snapshot.settings)
 		var analysis filters.Analysis
@@ -418,14 +523,16 @@ func (e *editor) render(exact, debounce bool) {
 		}
 		// Exact review retains the full result for inspecting fine detail.
 		size, warnings := img.Bounds().Size(), base.Warnings
+		thumbnail := studio.Thumbnail(img)
+		detectedCrop := studio.FrameCrop(base, diagnostics)
 		if exact {
 			base = studio.Base{}
 		}
 		e.post(ctx, func() {
 			e.finishJob()
 			*item = snapshot
-			e.base, e.exact = base, exact
-			e.rawEV, e.recover = item.settings.RawExposure, item.settings.Recover
+			e.base = base
+			e.detectedCrop = detectedCrop
 			item.status = "Ready"
 			mode := "Fast preview"
 			if exact {
@@ -444,6 +551,11 @@ func (e *editor) render(exact, debounce bool) {
 			}
 			e.status.Set(strings.Join(message, " · "))
 			e.source.Set(img)
+			e.sourceFull = exact
+			if inspect {
+				e.showPixels(img)
+			}
+			e.rememberThumbnail(item, thumbnail)
 			for i, signal := range e.hist {
 				var bins [256]uint64
 				for j, count := range analysis.Channels[i] {
@@ -462,6 +574,7 @@ func (e *editor) render(exact, debounce bool) {
 
 func (e *editor) renderFailed(item *entry, snapshot entry, err error) {
 	e.finishJob()
+	e.detectedCrop = image.Rectangle{}
 	*item = snapshot
 	item.status = "Error"
 	if errors.Is(err, rawdecode.ErrUnsupportedFormat) {

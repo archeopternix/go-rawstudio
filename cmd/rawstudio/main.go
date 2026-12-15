@@ -27,7 +27,14 @@ func run() error {
 	quality := flag.Int("quality", 92, "JPEG quality (1-100)")
 	maxEdge := flag.Int("max-edge", 0, "maximum output edge in pixels (0 for native size)")
 	private := flag.Bool("private", false, "omit source details from export metadata")
+	project := flag.String("project", "", "writable project folder for sidecars")
+	preset := flag.String("export-preset", "", "export preset YAML file")
+	rawMemory := flag.Uint64("raw-memory-mib", 512, "RAW development working allocation limit in MiB")
 	flag.Parse()
+	if *rawMemory < 1 || *rawMemory > 4096 {
+		return errors.New("RAW development allocation limit must be between 1 and 4096 MiB")
+	}
+	rawWorkingBytes := *rawMemory << 20
 	var c *studio.Calibration
 	if *calibration != "" {
 		var err error
@@ -37,21 +44,51 @@ func run() error {
 		}
 	}
 	options := studio.ExportOptions{Directory: *out, Suffix: *suffix, JPEG: *jpeg, Quality: *quality, MaxEdge: *maxEdge, Private: *private}
+	if *preset != "" {
+		var err error
+		options, err = studio.ReadExportPreset(*preset)
+		if err != nil {
+			return err
+		}
+		flag.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "out":
+				options.Directory = *out
+			case "suffix":
+				options.Suffix = *suffix
+			case "jpeg":
+				options.JPEG = *jpeg
+			case "quality":
+				options.Quality = *quality
+			case "max-edge":
+				options.MaxEdge = *maxEdge
+			case "private":
+				options.Private = *private
+			}
+		})
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 	if !*headless {
-		return desktop(ctx, c, options, flag.Args())
+		return desktop(ctx, c, options, *project, rawWorkingBytes, flag.Args())
 	}
 	if flag.NArg() == 0 {
 		return errors.New("pass at least one source path with -export")
 	}
 	var failures []error
-	for _, path := range flag.Args() {
+	preflight := options.Preflight(flag.Args())
+	for i, path := range flag.Args() {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(failures, err)...)
 		}
+		if preflight[i] != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", path, preflight[i]))
+			continue
+		}
 		photo, err := studio.Open(ctx, path)
 		if err == nil {
+			photo.ProjectDirectory = *project
+			photo.RawWorkingBytes = rawWorkingBytes
 			settings, sidecarErr := photo.Sidecar(c)
 			if errors.Is(sidecarErr, os.ErrNotExist) {
 				settings, sidecarErr = studio.Defaults(), nil

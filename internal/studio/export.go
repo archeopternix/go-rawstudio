@@ -13,49 +13,100 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
 type ExportOptions struct {
-	Directory string
-	Suffix    string
-	JPEG      bool
-	Quality   int
-	MaxEdge   int
-	Private   bool
+	Directory string `json:"directory,omitempty"`
+	Suffix    string `json:"suffix,omitempty"`
+	JPEG      bool   `json:"jpeg,omitempty"`
+	Quality   int    `json:"quality,omitempty"`
+	MaxEdge   int    `json:"max_edge,omitempty"`
+	Private   bool   `json:"private,omitempty"`
 }
 
-func (p Photo) Export(ctx context.Context, c *Calibration, settings Settings, options ExportOptions, stage func(string)) (string, error) {
-	if p.Path == "" {
-		return "", errors.New("select a source to export")
-	}
+func (options ExportOptions) validate() error {
 	if options.JPEG && (options.Quality < 1 || options.Quality > 100) {
-		return "", errors.New("JPEG quality must be between 1 and 100")
+		return errors.New("JPEG quality must be between 1 and 100")
 	}
 	if options.MaxEdge < 0 || options.MaxEdge > maxPixels {
-		return "", errors.New("invalid maximum output edge")
+		return errors.New("invalid maximum output edge")
 	}
 	if strings.ContainsAny(options.Suffix, `<>:"/\|?*`) {
-		return "", errors.New("invalid output suffix")
+		return errors.New("invalid output suffix")
+	}
+	return nil
+}
+
+func (options ExportOptions) target(source string) (string, error) {
+	if source == "" {
+		return "", errors.New("select a source to export")
+	}
+	if err := options.validate(); err != nil {
+		return "", err
+	}
+	source, err := filepath.Abs(source)
+	if err != nil {
+		return "", err
 	}
 	dir := options.Directory
 	if dir == "" {
-		dir = filepath.Join(filepath.Dir(p.Path), "Export")
+		dir = filepath.Join(filepath.Dir(source), "Export")
 	}
 	ext := ".png"
 	if options.JPEG {
 		ext = ".jpg"
 	}
-	name := filepath.Base(p.Path)
-	path := filepath.Join(dir, strings.TrimSuffix(name, filepath.Ext(name))+options.Suffix+ext)
-	metaPath := path + ".metadata.json"
-	for _, target := range []string{path, metaPath} {
+	name := filepath.Base(source)
+	return filepath.Abs(filepath.Join(dir, strings.TrimSuffix(name, filepath.Ext(name))+options.Suffix+ext))
+}
+
+func checkExportTarget(path string) error {
+	for _, target := range []string{path, path + ".metadata.json"} {
 		if _, err := os.Lstat(target); err == nil {
-			return "", fmt.Errorf("output already exists: %s", target)
+			return fmt.Errorf("output already exists: %s", target)
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return "", err
+			return err
 		}
 	}
+	return nil
+}
+
+// Preflight checks all batch targets before any image is developed.
+func (options ExportOptions) Preflight(sources []string) []error {
+	problems := make([]error, len(sources))
+	reserved := make(map[string]string, len(sources))
+	for i, source := range sources {
+		path, err := options.target(source)
+		if err == nil {
+			err = checkExportTarget(path)
+		}
+		if err == nil {
+			key := path
+			if runtime.GOOS == "windows" {
+				key = strings.ToLower(key)
+			}
+			if previous, found := reserved[key]; found {
+				err = fmt.Errorf("batch output collision with %s: %s", previous, path)
+			} else {
+				reserved[key] = source
+			}
+		}
+		problems[i] = err
+	}
+	return problems
+}
+
+func (p Photo) Export(ctx context.Context, c *Calibration, settings Settings, options ExportOptions, stage func(string)) (string, error) {
+	path, err := options.target(p.Path)
+	if err != nil {
+		return "", err
+	}
+	if err := checkExportTarget(path); err != nil {
+		return "", err
+	}
+	metaPath := path + ".metadata.json"
 	stage("Decoding and developing")
 	base, err := p.Develop(ctx, c, settings, true)
 	if err != nil {
@@ -66,7 +117,7 @@ func (p Photo) Export(ctx context.Context, c *Calibration, settings Settings, op
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return "", fmt.Errorf("create export directory: %w", err)
 	}
 	stage("Encoding")
@@ -80,7 +131,7 @@ func (p Photo) Export(ctx context.Context, c *Calibration, settings Settings, op
 		"orientation": 1, "algorithms": algorithms, "calibration_sha256": p.calibrationHash(c),
 	}
 	if !options.Private {
-		metadata["source_filename"] = name
+		metadata["source_filename"] = filepath.Base(p.Path)
 		metadata["source_sha256"] = p.Identity.SHA256
 		metadata["camera_make"] = p.Info.Metadata.Make
 		metadata["camera_model"] = p.Info.Metadata.Model
